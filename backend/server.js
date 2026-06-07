@@ -1,202 +1,299 @@
+// Exceed Props — a 1% selling agent that lists your home on Property24.
+const express = require("express");
+const cors = require("cors");
+const path = require("path");
+const bcrypt = require("bcrypt");
+const jwt = require("jsonwebtoken");
 
-const express=require("express");const sqlite3=require("sqlite3").verbose();const bcrypt=require("bcrypt");
-const jwt=require("jsonwebtoken");const cors=require("cors");const path=require("path");const Papa=require("papaparse");
-const multer=require("multer");const upload=multer({storage:multer.memoryStorage()});
-const app=express();const PORT=process.env.PORT||3000;const SECRET=process.env.SECRET||"change_me";
-const DB_PATH=process.env.DB_PATH||path.join(__dirname,"db.sqlite");
-app.use(cors());app.use(express.json());app.use(express.static(path.join(__dirname,"../frontend")));
-const db=new sqlite3.Database(DB_PATH);
+const dbmod = require("./db");
+const { run, get, all } = dbmod;
+const ai = require("./ai");
+const p24 = require("./property24");
 
-db.serialize(()=>{
-  db.run(`CREATE TABLE IF NOT EXISTS shuls(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,address TEXT DEFAULT '',area TEXT DEFAULT '',lat REAL,lon REAL)`);
-  db.run(`CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN('superadmin','admin','gabai')))`);
-  db.run(`CREATE TABLE IF NOT EXISTS user_shuls(userId INTEGER NOT NULL, shulId INTEGER NOT NULL, PRIMARY KEY(userId, shulId))`);
-  db.run(`CREATE TABLE IF NOT EXISTS minyanim(id INTEGER PRIMARY KEY AUTOINCREMENT,shulId INTEGER NOT NULL,type TEXT NOT NULL,time TEXT NOT NULL,note TEXT DEFAULT '')`);
-});
+const app = express();
+const PORT = process.env.PORT || 3000;
+const SECRET = process.env.SECRET || "change_me_in_production";
+const COMMISSION_RATE = Number(process.env.COMMISSION_RATE || 1.0); // percent
 
-const initialShuls=[
-"Adass Yeshurun Shul","Aish HaTorah","Chabad of Illovo","Chabad of Norwood","Chabad of Savoy","Chabad of Strathavon","Chabad Yeshiva – Main Campus (one of the 2 Chabad yeshivas)","Chabad Yeshiva – Secondary Campus (the second Chabad yeshiva)","Chofetz Chaim","Duek Neitz Minyan (Glenhazel)","Hama’or Centre","Keter Torah Synagogue","Kollel Yad Shaul","Linksfield-Senderwood Hebrew Congregation","Maharsha","Melrose Arch Minyan","Mizrachi Yeshiva College Shul","Norwood Shteibel","Ohr Somayach Glenhazel","Ohr Somayach Savoy","Ohr Somayach of Gallo Manor","Pine Street Shul (Glenhazel)","Pretoria Hebrew Congregation (Pretoria Shul)","Rabbi Hendler’s Shul (Sydenham area)","Rabbi Moffson’s Shul (Glenhazel)","Rav Tanzer’s Shul – Yeshiva College Campus","Sandton Shul (Beth Hamedrash Hagadol Sandton)","Shaarei Chayim Synagogue (Glenhazel)","Shomer Emunim Synagogue (Glenhazel)","Sunny Road Kehilla (Glenhazel)","Sydenham Highlands North Hebrew Congregation (Sydenham Shul)","Torah Academy Shul (Glenhazel)","Yeshiva Gedolah of Johannesburg","Young Chabad Minyan (Glenhazel)","The Beis Shul (Glenhazel)"
+app.use(cors());
+app.use(express.json({ limit: "2mb" }));
+app.use(express.static(path.join(__dirname, "../frontend")));
+
+// ---------- helpers ----------
+function sign(user) {
+  return jwt.sign({ id: user.id, role: user.role }, SECRET, { expiresIn: "7d" });
+}
+function auth(req, res, next) {
+  const t = req.headers.authorization?.split(" ")[1];
+  if (!t) return res.status(401).json({ error: "Not signed in" });
+  jwt.verify(t, SECRET, (e, u) => {
+    if (e) return res.status(403).json({ error: "Session expired" });
+    req.user = u;
+    next();
+  });
+}
+function adminOnly(req, res, next) {
+  if (req.user?.role !== "admin") return res.status(403).json({ error: "Admins only" });
+  next();
+}
+const PROP_FIELDS = [
+  "title", "propertyType", "address", "suburb", "city", "province", "postalCode",
+  "bedrooms", "bathrooms", "garages", "erfSize", "floorSize", "price", "description",
 ];
-const ADMIN_EMAIL=process.env.ADMIN_EMAIL;const ADMIN_PASSWORD=process.env.ADMIN_PASSWORD;
-db.get("SELECT COUNT(*) c FROM shuls",(e,r)=>{if(!e&&r&&r.c===0){const st=db.prepare("INSERT INTO shuls(name,address,area) VALUES(?,?,?)");initialShuls.forEach(n=>st.run(n,"",""));st.finalize(()=>console.log("Seeded shuls"));}});
-db.get("SELECT COUNT(*) c FROM users",(e,r)=>{if(!e&&r&&r.c===0&&ADMIN_EMAIL&&ADMIN_PASSWORD){bcrypt.hash(ADMIN_PASSWORD,10).then(h=>{db.run("INSERT INTO users(email,password,role) VALUES(?,?,?)",[ADMIN_EMAIL,h,"superadmin"],()=>console.log("Seeded superadmin"));});}});
+function shapeProperty(row) {
+  if (!row) return row;
+  const out = { ...row };
+  try { out.features = JSON.parse(row.features || "[]"); } catch { out.features = []; }
+  try { out.images = JSON.parse(row.images || "[]"); } catch { out.images = []; }
+  out.commissionDue = row.salePrice ? Math.round((row.salePrice * (row.commissionRate || COMMISSION_RATE)) / 100) : 0;
+  delete out.p24Feed; // large; fetched separately
+  return out;
+}
+async function ownedProperty(req, res) {
+  const row = await get("SELECT * FROM properties WHERE id=?", [req.params.id]);
+  if (!row) { res.status(404).json({ error: "Property not found" }); return null; }
+  if (req.user.role !== "admin" && row.userId !== req.user.id) {
+    res.status(403).json({ error: "Not your property" }); return null;
+  }
+  return row;
+}
 
-function auth(req,res,next){const t=req.headers.authorization?.split(" ")[1];if(!t)return res.status(401).json({error:"No token"});jwt.verify(t,SECRET,(e,u)=>{if(e)return res.status(403).json({error:"Invalid token"});req.user=u;next();});}
-function allow(...roles){return (req,res,next)=>{if(!req.user||!roles.includes(req.user.role))return res.status(403).json({error:"Forbidden"});next();}}
-async function geocode(address){if(!address)return {lat:null,lon:null};try{const r=await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(address)}`);const j=await r.json();if(Array.isArray(j)&&j[0])return {lat:parseFloat(j[0].lat),lon:parseFloat(j[0].lon)};}catch(e){}return {lat:null,lon:null};}
+// ---------- public config ----------
+app.get("/api/config", (req, res) =>
+  res.json({
+    aiEnabled: ai.aiEnabled,
+    p24Live: p24.LIVE,
+    agencyName: p24.AGENCY_NAME,
+    commissionRate: COMMISSION_RATE,
+  })
+);
 
-app.post("/login",(req,res)=>{const{email,password}=req.body;db.get("SELECT * FROM users WHERE email=?",[email],async(e,u)=>{if(e)return res.status(500).json({error:"DB error"});if(!u)return res.status(400).json({error:"User not found"});const ok=await bcrypt.compare(password,u.password);if(!ok)return res.status(400).json({error:"Wrong password"});const token=jwt.sign({id:u.id,role:u.role},SECRET,{expiresIn:"2d"});res.json({token,role:u.role});});});
+// ---------- auth ----------
+app.post("/api/signup", async (req, res) => {
+  const { email, password, name, phone } = req.body || {};
+  if (!email || !password) return res.status(400).json({ error: "Email and password required" });
+  const exists = await get("SELECT id FROM users WHERE email=?", [email.toLowerCase()]);
+  if (exists) return res.status(400).json({ error: "That email is already registered" });
+  const hash = await bcrypt.hash(password, 10);
+  const r = await run(
+    "INSERT INTO users(email,password,name,phone,role) VALUES(?,?,?,?,'seller')",
+    [email.toLowerCase(), hash, name || "", phone || ""]
+  );
+  const user = await get("SELECT id,email,name,phone,role FROM users WHERE id=?", [r.id]);
+  res.json({ token: sign(user), user });
+});
 
-// Users (superadmin only)
-app.get("/users",auth,allow("superadmin"),(req,res)=>{
-  const sql=`SELECT u.id,u.email,u.role,group_concat(us.shulId) shulIds FROM users u LEFT JOIN user_shuls us ON us.userId=u.id GROUP BY u.id ORDER BY u.role DESC,u.email`;
-  db.all(sql,[],(e,rows)=>res.status(e?500:200).json(e?{error:"DB error"}:rows));
+app.post("/api/login", async (req, res) => {
+  const { email, password } = req.body || {};
+  const u = await get("SELECT * FROM users WHERE email=?", [(email || "").toLowerCase()]);
+  if (!u) return res.status(400).json({ error: "No account with that email" });
+  if (!(await bcrypt.compare(password || "", u.password)))
+    return res.status(400).json({ error: "Incorrect password" });
+  res.json({ token: sign(u), user: { id: u.id, email: u.email, name: u.name, phone: u.phone, role: u.role } });
 });
-app.post("/users",auth,allow("superadmin"),async(req,res)=>{
-  const{email,password,role}=req.body; if(!email||!password||!role) return res.status(400).json({error:"Missing fields"});
-  const h=await bcrypt.hash(password,10);
-  db.run("INSERT INTO users(email,password,role) VALUES(?,?,?)",[email,h,role],function(err){res.status(err?400:200).json(err?{error:err.message}:{id:this.lastID});});
+
+app.get("/api/me", auth, async (req, res) => {
+  const u = await get("SELECT id,email,name,phone,role FROM users WHERE id=?", [req.user.id]);
+  res.json(u);
 });
-app.put("/users/:id",auth,allow("superadmin"),async(req,res)=>{
-  const id=parseInt(req.params.id,10); const{role,password}=req.body;
-  db.get("SELECT role FROM users WHERE id=?", [id], async (e,row)=>{
-    if(e||!row) return res.status(404).json({error:"User not found"});
-    if(role && row.role==="superadmin" && role!=="superadmin"){
-      db.get("SELECT COUNT(*) c FROM users WHERE role='superadmin'", (e2, r2)=>{
-        if(e2) return res.status(500).json({error:"DB error"});
-        if(r2.c<=1) return res.status(400).json({error:"Cannot demote the last superadmin"});
-        updateUser();
-      });
-    } else { updateUser(); }
-    async function updateUser(){
-      const sets=[],p=[];
-      if(role){sets.push("role=?");p.push(role);} if(password){const h=await bcrypt.hash(password,10);sets.push("password=?");p.push(h);}
-      if(!sets.length) return res.json({updated:0}); p.push(id);
-      db.run(`UPDATE users SET ${sets.join(", ")} WHERE id=?`,p,function(err){res.status(err?400:200).json(err?{error:err.message}:{updated:this.changes});});
-    }
-  });
+
+// ---------- properties ----------
+app.get("/api/properties", auth, async (req, res) => {
+  const rows = req.user.role === "admin"
+    ? await all("SELECT * FROM properties ORDER BY updatedAt DESC")
+    : await all("SELECT * FROM properties WHERE userId=? ORDER BY updatedAt DESC", [req.user.id]);
+  res.json(rows.map(shapeProperty));
 });
-app.put("/users/:id/shuls",auth,allow("superadmin"),(req,res)=>{
-  const id=parseInt(req.params.id,10); const shulIds=Array.isArray(req.body)?req.body:[];
-  db.serialize(()=>{
-    db.run("DELETE FROM user_shuls WHERE userId=?",[id],e=>{
-      if(e) return res.status(400).json({error:e.message});
-      if(!shulIds.length) return res.json({assigned:0});
-      const st=db.prepare("INSERT INTO user_shuls(userId,shulId) VALUES(?,?)"); shulIds.forEach(sid=>st.run(id,sid));
-      st.finalize(err=>res.status(err?400:200).json(err?{error:err.message}:{assigned:shulIds.length}));
+
+app.post("/api/properties", auth, async (req, res) => {
+  const b = req.body || {};
+  const r = await run(
+    `INSERT INTO properties(userId,title,propertyType,address,suburb,city,province,postalCode,
+      bedrooms,bathrooms,garages,erfSize,floorSize,price,description,features,images,commissionRate)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [
+      req.user.id, b.title || "", b.propertyType || "House", b.address || "", b.suburb || "",
+      b.city || "", b.province || "", b.postalCode || "",
+      +b.bedrooms || 0, +b.bathrooms || 0, +b.garages || 0, +b.erfSize || 0, +b.floorSize || 0,
+      +b.price || 0, b.description || "",
+      JSON.stringify(Array.isArray(b.features) ? b.features : []),
+      JSON.stringify(Array.isArray(b.images) ? b.images : []),
+      COMMISSION_RATE,
+    ]
+  );
+  const row = await get("SELECT * FROM properties WHERE id=?", [r.id]);
+  res.json(shapeProperty(row));
+});
+
+app.get("/api/properties/:id", auth, async (req, res) => {
+  const row = await ownedProperty(req, res);
+  if (row) res.json(shapeProperty(row));
+});
+
+app.put("/api/properties/:id", auth, async (req, res) => {
+  const row = await ownedProperty(req, res);
+  if (!row) return;
+  const b = req.body || {};
+  const sets = [], params = [];
+  for (const f of PROP_FIELDS) {
+    if (f in b) { sets.push(`${f}=?`); params.push(b[f]); }
+  }
+  if ("features" in b) { sets.push("features=?"); params.push(JSON.stringify(b.features || [])); }
+  if ("images" in b) { sets.push("images=?"); params.push(JSON.stringify(b.images || [])); }
+  sets.push("updatedAt=datetime('now')");
+  params.push(req.params.id);
+  await run(`UPDATE properties SET ${sets.join(", ")} WHERE id=?`, params);
+  res.json(shapeProperty(await get("SELECT * FROM properties WHERE id=?", [req.params.id])));
+});
+
+app.delete("/api/properties/:id", auth, async (req, res) => {
+  const row = await ownedProperty(req, res);
+  if (!row) return;
+  await run("DELETE FROM properties WHERE id=?", [req.params.id]);
+  await run("DELETE FROM inquiries WHERE propertyId=?", [req.params.id]);
+  res.json({ ok: true });
+});
+
+// ---------- AI ----------
+app.post("/api/ai/price", auth, async (req, res) => {
+  res.json(await ai.suggestPrice(req.body || {}));
+});
+app.post("/api/ai/describe", auth, async (req, res) => {
+  res.json({ description: await ai.generateDescription(req.body || {}) });
+});
+app.post("/api/ai/chat", auth, async (req, res) => {
+  const { history, message } = req.body || {};
+  res.json({ reply: await ai.chat(history, message) });
+});
+
+// ---------- mandate + Property24 submission ----------
+app.post("/api/properties/:id/mandate", auth, async (req, res) => {
+  const row = await ownedProperty(req, res);
+  if (!row) return;
+  const signer = (req.body?.signer || "").trim();
+  if (!signer) return res.status(400).json({ error: "Please type your full name to accept the mandate" });
+  await run(
+    "UPDATE properties SET mandateAcceptedAt=datetime('now'), mandateSigner=?, updatedAt=datetime('now') WHERE id=?",
+    [signer, row.id]
+  );
+  res.json(shapeProperty(await get("SELECT * FROM properties WHERE id=?", [row.id])));
+});
+
+app.post("/api/properties/:id/submit", auth, async (req, res) => {
+  const row = await ownedProperty(req, res);
+  if (!row) return;
+  if (!row.mandateAcceptedAt) return res.status(400).json({ error: "Accept the 1% mandate before listing" });
+  if (!row.price || row.price <= 0) return res.status(400).json({ error: "Set an asking price first" });
+  if (!row.title || !row.suburb) return res.status(400).json({ error: "A title and suburb are required" });
+  try {
+    const result = await p24.submit(row);
+    const status = result.live ? "submitted" : "live"; // sandbox auto-publishes for demo visibility
+    await run(
+      "UPDATE properties SET status=?, p24Reference=?, p24Url=?, p24Feed=?, updatedAt=datetime('now') WHERE id=?",
+      [status, result.reference, result.url, result.feed, row.id]
+    );
+    res.json({
+      ok: true,
+      live: result.live,
+      property: shapeProperty(await get("SELECT * FROM properties WHERE id=?", [row.id])),
     });
+  } catch (e) {
+    console.error("submit error:", e.message);
+    res.status(502).json({ error: e.message });
+  }
+});
+
+app.get("/api/properties/:id/feed.xml", auth, async (req, res) => {
+  const row = await ownedProperty(req, res);
+  if (!row) return;
+  res.setHeader("Content-Type", "application/xml");
+  res.send(row.p24Feed || p24.buildFeed(row));
+});
+
+// ---------- inquiries ----------
+// Public: a buyer (or a Property24 lead webhook) submits an enquiry.
+app.post("/api/properties/:id/inquiries", async (req, res) => {
+  const row = await get("SELECT id FROM properties WHERE id=?", [req.params.id]);
+  if (!row) return res.status(404).json({ error: "Property not found" });
+  const b = req.body || {};
+  if (!b.name && !b.email && !b.phone) return res.status(400).json({ error: "Leave a name and a way to reach you" });
+  await run(
+    "INSERT INTO inquiries(propertyId,name,email,phone,message,source) VALUES(?,?,?,?,?,?)",
+    [row.id, b.name || "", b.email || "", b.phone || "", b.message || "", b.source || "website"]
+  );
+  res.json({ ok: true });
+});
+
+app.get("/api/properties/:id/inquiries", auth, async (req, res) => {
+  const row = await ownedProperty(req, res);
+  if (!row) return;
+  res.json(await all("SELECT * FROM inquiries WHERE propertyId=? ORDER BY createdAt DESC", [row.id]));
+});
+
+// ---------- admin ----------
+app.get("/api/admin/properties", auth, adminOnly, async (req, res) => {
+  const rows = await all(
+    `SELECT p.*, u.email AS ownerEmail, u.name AS ownerName, u.phone AS ownerPhone
+     FROM properties p JOIN users u ON u.id=p.userId ORDER BY p.updatedAt DESC`
+  );
+  res.json(rows.map(shapeProperty));
+});
+
+app.put("/api/admin/properties/:id/status", auth, adminOnly, async (req, res) => {
+  const row = await get("SELECT * FROM properties WHERE id=?", [req.params.id]);
+  if (!row) return res.status(404).json({ error: "Property not found" });
+  const b = req.body || {};
+  const valid = ["draft", "submitted", "live", "sold", "withdrawn"];
+  const sets = [], params = [];
+  if (b.status && valid.includes(b.status)) { sets.push("status=?"); params.push(b.status); }
+  if ("p24Reference" in b) { sets.push("p24Reference=?"); params.push(b.p24Reference); }
+  if ("p24Url" in b) { sets.push("p24Url=?"); params.push(b.p24Url); }
+  if ("salePrice" in b) { sets.push("salePrice=?"); params.push(+b.salePrice || 0); }
+  if (!sets.length) return res.status(400).json({ error: "Nothing to update" });
+  sets.push("updatedAt=datetime('now')");
+  params.push(req.params.id);
+  await run(`UPDATE properties SET ${sets.join(", ")} WHERE id=?`, params);
+  res.json(shapeProperty(await get("SELECT * FROM properties WHERE id=?", [req.params.id])));
+});
+
+app.get("/api/admin/stats", auth, adminOnly, async (req, res) => {
+  const counts = await all("SELECT status, COUNT(*) c FROM properties GROUP BY status");
+  const sold = await get(
+    "SELECT COUNT(*) n, COALESCE(SUM(salePrice),0) gross, COALESCE(SUM(salePrice*commissionRate/100),0) commission FROM properties WHERE status='sold'"
+  );
+  const sellers = await get("SELECT COUNT(*) n FROM users WHERE role='seller'");
+  res.json({
+    byStatus: counts.reduce((a, r) => ((a[r.status] = r.c), a), {}),
+    soldCount: sold.n,
+    grossSold: sold.gross,
+    commissionEarned: Math.round(sold.commission),
+    sellers: sellers.n,
   });
 });
 
-// Shuls + minyanim
-app.get("/shuls",(req,res)=>{
-  db.all("SELECT * FROM shuls ORDER BY name COLLATE NOCASE",[],(e,shuls)=>{
-    if(e) return res.status(500).json({error:"DB error"});
-    const ids=shuls.map(s=>s.id); if(!ids.length) return res.json([]);
-    db.all(`SELECT * FROM minyanim WHERE shulId IN (${ids.map(()=>"?").join(",")}) ORDER BY type,time`,ids,(e2,mins)=>{
-      if(e2) return res.status(500).json({error:"DB error"});
-      const g={}; mins.forEach(m=>{ (g[m.shulId]=g[m.shulId]||[]).push(m); });
-      res.json(shuls.map(s=>({...s,minyanim:g[s.id]||[]})));
-    });
-  });
-});
-app.get("/shuls/:id/full",(req,res)=>{
-  const id=parseInt(req.params.id,10);
-  db.get("SELECT * FROM shuls WHERE id=?",[id],(e,s)=>{
-    if(e||!s) return res.status(404).json({error:"Not found"});
-    db.all("SELECT * FROM minyanim WHERE shulId=? ORDER BY type,time",[id],(e2,mins)=>res.json({...s,minyanim:mins||[]}));
-  });
+app.get("/api/admin/inquiries", auth, adminOnly, async (req, res) => {
+  res.json(await all(
+    `SELECT i.*, p.title AS propertyTitle FROM inquiries i
+     JOIN properties p ON p.id=i.propertyId ORDER BY i.createdAt DESC`
+  ));
 });
 
-function canEdit(user,shulId,cb){ if(user.role==="superadmin"||user.role==="admin") return cb(true);
-  db.get("SELECT 1 FROM user_shuls WHERE userId=? AND shulId=?",[user.id,shulId],(e,row)=> cb(!e&&!!row)); }
+// SPA-ish fallthrough to the landing page.
+app.get("/", (req, res) => res.sendFile(path.join(__dirname, "../frontend/index.html")));
 
-app.post("/shuls",auth,allow("superadmin","admin"),async(req,res)=>{
-  const {name,address,area}=req.body; if(!name) return res.status(400).json({error:"Missing name"});
-  const {lat,lon}=await geocode(address||"");
-  db.run("INSERT INTO shuls(name,address,area,lat,lon) VALUES(?,?,?,?,?)",[name,address||"",area||"",lat,lon],
-    function(err){res.status(err?400:200).json(err?{error:err.message}:{id:this.lastID,lat,lon});});
-});
-app.put("/shuls/:id",auth,(req,res)=>{
-  const id=parseInt(req.params.id,10); const {name,address,area}=req.body;
-  canEdit(req.user,id, async ok=>{
-    if(!ok) return res.status(403).json({error:"No permission"});
-    const sets=[],p=[];
-    if(typeof name!=="undefined"){sets.push("name=?");p.push(name);}
-    if(typeof address!=="undefined"){const geo=await geocode(address||"");sets.push("address=?","lat=?","lon=?");p.push(address||"",geo.lat,geo.lon);}
-    if(typeof area!=="undefined"){sets.push("area=?");p.push(area||"");}
-    if(!sets.length) return res.json({updated:0}); p.push(id);
-    db.run(`UPDATE shuls SET ${sets.join(", ")} WHERE id=?`,p,function(err){res.status(err?400:200).json(err?{error:err.message}:{updated:this.changes});});
-  });
-});
-app.put("/shuls/:id/minyanim",auth,(req,res)=>{
-  const id=parseInt(req.params.id,10); const items=Array.isArray(req.body)?req.body:[];
-  canEdit(req.user,id, ok=>{
-    if(!ok) return res.status(403).json({error:"No permission"});
-    db.serialize(()=>{
-      db.run("DELETE FROM minyanim WHERE shulId=?",[id],e=>{
-        if(e) return res.status(400).json({error:e.message});
-        if(!items.length) return res.json({replaced:0});
-        const st=db.prepare("INSERT INTO minyanim(shulId,type,time,note) VALUES(?,?,?,?)");
-        items.forEach(it=> st.run(id,it.type,it.time,it.note||""));
-        st.finalize(err=> res.status(err?400:200).json(err?{error:err.message}:{replaced:items.length}));
-      });
-    });
-  });
-});
-
-app.get("/my-shuls",auth,(req,res)=>{
-  if(req.user.role==="superadmin"||req.user.role==="admin"){ return db.all("SELECT * FROM shuls ORDER BY name",[],(e,rows)=> res.json(rows||[])); }
-  db.all("SELECT s.* FROM shuls s INNER JOIN user_shuls us ON us.shulId=s.id WHERE us.userId=? ORDER BY s.name",[req.user.id],(e,rows)=> res.json(rows||[]));
-});
-
-/** EXPORT CSV endpoints (superadmin) */
-const csvOpts={header:true,quotes:true,skipEmptyLines:true};
-app.get("/export/users.csv",auth,allow("superadmin"),(req,res)=>{
-  db.all("SELECT id,email,role,password as password_hash FROM users",[],(e,rows)=>{
-    if(e) return res.status(500).send("DB error");
-    const csv=Papa.unparse(rows,csvOpts);
-    res.setHeader("Content-Type","text/csv");res.setHeader("Content-Disposition",'attachment; filename="users.csv"');res.send(csv);
-  });
-});
-app.get("/export/shuls.csv",auth,allow("superadmin"),(req,res)=>{
-  db.all("SELECT id,name,address,area,lat,lon FROM shuls",[],(e,rows)=>{
-    if(e) return res.status(500).send("DB error");
-    const csv=Papa.unparse(rows,csvOpts);
-    res.setHeader("Content-Type","text/csv");res.setHeader("Content-Disposition",'attachment; filename="shuls.csv"');res.send(csv);
-  });
-});
-app.get("/export/minyanim.csv",auth,allow("superadmin"),(req,res)=>{
-  db.all("SELECT id,shulId,type,time,note FROM minyanim",[],(e,rows)=>{
-    if(e) return res.status(500).send("DB error");
-    const csv=Papa.unparse(rows,csvOpts);
-    res.setHeader("Content-Type","text/csv");res.setHeader("Content-Disposition",'attachment; filename="minyanim.csv"');res.send(csv);
-  });
-});
-
-/** IMPORT CSV (superadmin). Accepts multipart with optional files: users, shuls, minyanim.
- *  If ?replace=1, it will clear tables first. Password handling:
- *  - If "password" column present and non-empty, it will be hashed and used.
- *  - Else if "password_hash" column present, it's used as-is.
- */
-app.post("/import",auth,allow("superadmin"),upload.fields([{name:"users"},{name:"shuls"},{name:"minyanim"}]),async(req,res)=>{
-  const replace=String(req.query.replace||"0")==="1";
-  function parseCSV(buf){return Papa.parse(buf.toString("utf8"),{header:true,skipEmptyLines:true}).data;}
-  try{
-    if(replace){
-      await new Promise(ok=>db.serialize(()=>{db.run("DELETE FROM user_shuls");db.run("DELETE FROM minyanim");db.run("DELETE FROM users");db.run("DELETE FROM shuls",ok);}));
+dbmod.init().then(async () => {
+  // Seed an admin if env credentials are provided and none exists yet.
+  const { ADMIN_EMAIL, ADMIN_PASSWORD } = process.env;
+  if (ADMIN_EMAIL && ADMIN_PASSWORD) {
+    const existing = await get("SELECT id FROM users WHERE email=?", [ADMIN_EMAIL.toLowerCase()]);
+    if (!existing) {
+      const hash = await bcrypt.hash(ADMIN_PASSWORD, 10);
+      await run("INSERT INTO users(email,password,name,role) VALUES(?,?,?,'admin')",
+        [ADMIN_EMAIL.toLowerCase(), hash, "Administrator"]);
+      console.log("Seeded admin:", ADMIN_EMAIL);
     }
-    if(req.files?.shuls?.[0]){
-      const rows=parseCSV(req.files.shuls[0].buffer);
-      for(const r of rows){
-        await new Promise(ok=>{
-          const p=[r.name||"",r.address||"",r.area||"",r.lat?Number(r.lat):null,r.lon?Number(r.lon):null];
-          db.run("INSERT INTO shuls(name,address,area,lat,lon) VALUES(?,?,?,?,?)",p,()=>ok());
-        });
-      }
-    }
-    if(req.files?.users?.[0]){
-      const rows=parseCSV(req.files.users[0].buffer);
-      for(const r of rows){
-        const email=String(r.email||""); if(!email) continue;
-        let passHash=String(r.password_hash||"");
-        if(r.password && String(r.password).trim().length){ passHash=await bcrypt.hash(String(r.password).trim(),10); }
-        if(!passHash) passHash=await bcrypt.hash("changeme123",10);
-        const role=(r.role==="admin"||r.role==="gabai")?r.role:"superadmin";
-        await new Promise(ok=>db.run("INSERT INTO users(email,password,role) VALUES(?,?,?)",[email,passHash,role],()=>ok()));
-      }
-    }
-    if(req.files?.minyanim?.[0]){
-      const rows=parseCSV(req.files.minyanim[0].buffer);
-      for(const r of rows){
-        const p=[Number(r.shulId),String(r.type||""),String(r.time||""),String(r.note||"")];
-        if(!p[0] || !p[1] || !p[2]) continue;
-        await new Promise(ok=>db.run("INSERT INTO minyanim(shulId,type,time,note) VALUES(?,?,?,?)",p,()=>ok()));
-      }
-    }
-    res.json({ok:true});
-  }catch(err){ console.error(err); res.status(400).json({error:"Import failed"}); }
+  }
+  app.listen(PORT, () =>
+    console.log(`Exceed Props running on :${PORT}  (AI: ${ai.aiEnabled ? "on" : "off"}, P24: ${p24.LIVE ? "live" : "sandbox"})`)
+  );
 });
-
-app.get("/",(req,res)=>res.sendFile(path.join(__dirname,"../frontend/index.html")));
-app.listen(PORT,()=>console.log("Minyanim SA running on "+PORT));

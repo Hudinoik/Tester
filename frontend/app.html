@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Exceed Props — Dashboard</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand" style="cursor:pointer" onclick="go('dashboard')"><span class="dot"></span> Exceed<span class="one">Props</span></div>
+    <div class="nav">
+      <button class="btn ghost sm" onclick="go('dashboard')">🏠 <span class="label">My properties</span></button>
+      <button class="btn ghost sm" onclick="go('assistant')">💬 <span class="label">Assistant</span></button>
+      <button class="btn ghost sm hidden" id="navAdmin" onclick="go('admin')">📊 <span class="label">Admin</span></button>
+      <button class="btn ghost sm" onclick="logout()">Sign out</button>
+    </div>
+  </div>
+
+  <div class="container" id="view" style="padding-top:24px; padding-bottom:60px;"></div>
+
+  <script src="app.js"></script>
+  <script>
+    if (!requireAuth()) { /* redirected */ }
+    let CONFIG = { aiEnabled: false, p24Live: false, agencyName: "Exceed Props", commissionRate: 1 };
+    let ME = Store.user || {};
+    const SA_PROVINCES = ["Gauteng","Western Cape","KwaZulu-Natal","Eastern Cape","Free State","Limpopo","Mpumalanga","North West","Northern Cape"];
+    const PROP_TYPES = ["House","Apartment / Flat","Townhouse","Vacant Land","Farm / Smallholding","Commercial"];
+
+    async function boot() {
+      try {
+        CONFIG = await api("/config", { auth: false });
+        ME = await api("/me");
+        Store.user = ME;
+        if (ME.role === "admin") document.getElementById("navAdmin").classList.remove("hidden");
+      } catch (e) { /* api() handles auth bounce */ }
+      route();
+    }
+    window.addEventListener("hashchange", route);
+
+    function go(path) { location.hash = path; }
+    const view = () => document.getElementById("view");
+
+    function route() {
+      const [page, id] = (location.hash.replace("#", "") || "dashboard").split("/");
+      if (page === "dashboard") return renderDashboard();
+      if (page === "new") return renderEditor(null);
+      if (page === "edit") return renderEditor(id);
+      if (page === "property") return renderProperty(id);
+      if (page === "assistant") return renderAssistant();
+      if (page === "admin") return ME.role === "admin" ? renderAdmin() : go("dashboard");
+      return renderDashboard();
+    }
+
+    // ---------------- DASHBOARD ----------------
+    async function renderDashboard() {
+      view().innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+        <div><h2 style="margin:0">My properties</h2><div class="muted">Hi ${escapeHtml(ME.name || ME.email)} — manage your listings below.</div></div>
+        <button class="btn accent" onclick="go('new')">+ New listing</button></div>
+        <div id="list" class="muted">Loading…</div>`;
+      try {
+        const props = await api("/properties");
+        const list = document.getElementById("list");
+        if (!props.length) {
+          list.innerHTML = `<div class="card center"><p>You haven't added a property yet.</p>
+            <button class="btn accent" onclick="go('new')">List your first property</button></div>`;
+          return;
+        }
+        list.classList.remove("muted");
+        list.innerHTML = props.map(cardHtml).join("");
+      } catch (e) { toast(e.message, true); }
+    }
+
+    function cardHtml(p) {
+      const img = (p.images && p.images[0]) ? `background-image:url('${escapeHtml(p.images[0])}')` : "";
+      return `<div class="prop" onclick="go('property/${p.id}')">
+        <div class="thumb" style="${img}">${img ? "" : "🏡"}</div>
+        <div class="meta">
+          <b>${escapeHtml(p.title || "Untitled property")}</b>
+          <div class="muted">${escapeHtml([p.suburb, p.city].filter(Boolean).join(", ") || "Location not set")}
+            &middot; ${p.bedrooms||0} bed &middot; ${p.bathrooms||0} bath</div>
+        </div>
+        <div style="text-align:right">
+          <div class="price">${p.price ? money(p.price) : "—"}</div>
+          <span class="badge ${p.status}">${p.status}</span>
+        </div>
+      </div>`;
+    }
+
+    // ---------------- EDITOR ----------------
+    async function renderEditor(id) {
+      let p = { propertyType: "House", features: [], images: [] };
+      if (id) { try { p = await api("/properties/" + id); } catch (e) { return toast(e.message, true); } }
+      const aiNote = CONFIG.aiEnabled ? "" :
+        `<div class="notice" style="margin-bottom:14px">AI assistant runs in offline mode (no API key set) — suggestions use built-in heuristics/templates.</div>`;
+      view().innerHTML = `
+        <button class="btn ghost sm" onclick="go(${id ? `'property/${id}'` : "'dashboard'"})">← Back</button>
+        <h2 style="margin:8px 0 2px">${id ? "Edit listing" : "New listing"}</h2>
+        <div class="muted" style="margin-bottom:14px">Fill in your property details. Use the AI helpers for pricing and the description.</div>
+        ${aiNote}
+        <div class="card">
+          <label>Listing title</label>
+          <input id="f_title" value="${escapeHtml(p.title||"")}" placeholder="e.g. Sunny 3-bed family home in Greenside" />
+          <div class="field-row">
+            <div><label>Property type</label><select id="f_propertyType">${PROP_TYPES.map(t=>`<option ${p.propertyType===t?"selected":""}>${t}</option>`).join("")}</select></div>
+            <div><label>Province</label><select id="f_province"><option value="">Select…</option>${SA_PROVINCES.map(t=>`<option ${p.province===t?"selected":""}>${t}</option>`).join("")}</select></div>
+          </div>
+          <div class="field-row">
+            <div><label>Suburb</label><input id="f_suburb" value="${escapeHtml(p.suburb||"")}" placeholder="Greenside" /></div>
+            <div><label>City</label><input id="f_city" value="${escapeHtml(p.city||"")}" placeholder="Johannesburg" /></div>
+            <div><label>Postal code</label><input id="f_postalCode" value="${escapeHtml(p.postalCode||"")}" /></div>
+          </div>
+          <label>Street address</label>
+          <input id="f_address" value="${escapeHtml(p.address||"")}" placeholder="12 Mountain View Road" />
+          <div class="field-row">
+            <div><label>Bedrooms</label><input id="f_bedrooms" type="number" min="0" step="0.5" value="${p.bedrooms||0}" /></div>
+            <div><label>Bathrooms</label><input id="f_bathrooms" type="number" min="0" step="0.5" value="${p.bathrooms||0}" /></div>
+            <div><label>Garages</label><input id="f_garages" type="number" min="0" step="1" value="${p.garages||0}" /></div>
+          </div>
+          <div class="field-row">
+            <div><label>Floor size (m²)</label><input id="f_floorSize" type="number" min="0" value="${p.floorSize||0}" /></div>
+            <div><label>Erf size (m²)</label><input id="f_erfSize" type="number" min="0" value="${p.erfSize||0}" /></div>
+          </div>
+          <label>Key features <span class="muted">(one per line)</span></label>
+          <textarea id="f_features" placeholder="Solar / inverter\nSwimming pool\nFibre ready">${escapeHtml((p.features||[]).join("\n"))}</textarea>
+          <label>Photo URLs <span class="muted">(one per line — links to your hosted images)</span></label>
+          <textarea id="f_images" placeholder="https://…/photo1.jpg">${escapeHtml((p.images||[]).join("\n"))}</textarea>
+        </div>
+
+        <div class="card">
+          <h3>💰 Asking price</h3>
+          <div class="field-row" style="align-items:flex-end">
+            <div><label>Price (ZAR)</label><input id="f_price" type="number" min="0" value="${p.price||0}" /></div>
+            <div style="flex:none"><button class="btn ghost" id="btnPrice" onclick="suggestPrice()">✨ Suggest a price</button></div>
+          </div>
+          <div id="priceRationale" class="muted" style="margin-top:8px"></div>
+        </div>
+
+        <div class="card">
+          <h3>📝 Description</h3>
+          <button class="btn ghost sm" id="btnDesc" onclick="genDescription()" style="margin-bottom:8px">✨ Generate from details</button>
+          <textarea id="f_description" style="min-height:150px" placeholder="Describe your home…">${escapeHtml(p.description||"")}</textarea>
+        </div>
+
+        <div style="display:flex;gap:10px">
+          <button class="btn accent" onclick="saveProperty(${id||"null"})">${id ? "Save changes" : "Create listing"}</button>
+          <button class="btn ghost" onclick="go(${id ? `'property/${id}'` : "'dashboard'"})">Cancel</button>
+        </div>`;
+    }
+
+    function gatherForm() {
+      const num = (x) => Number(document.getElementById("f_"+x).value) || 0;
+      const str = (x) => document.getElementById("f_"+x).value.trim();
+      const lines = (x) => document.getElementById("f_"+x).value.split("\n").map(s=>s.trim()).filter(Boolean);
+      return {
+        title: str("title"), propertyType: str("propertyType"), address: str("address"),
+        suburb: str("suburb"), city: str("city"), province: str("province"), postalCode: str("postalCode"),
+        bedrooms: num("bedrooms"), bathrooms: num("bathrooms"), garages: num("garages"),
+        erfSize: num("erfSize"), floorSize: num("floorSize"), price: num("price"),
+        description: str("description"), features: lines("features"), images: lines("images"),
+      };
+    }
+
+    async function suggestPrice() {
+      const btn = document.getElementById("btnPrice"); btn.disabled = true; btn.textContent = "Thinking…";
+      try {
+        const r = await api("/ai/price", { method: "POST", body: gatherForm() });
+        document.getElementById("f_price").value = r.mid;
+        document.getElementById("priceRationale").innerHTML =
+          `<b>Suggested range:</b> ${money(r.low)} – ${money(r.high)} &middot; midpoint ${money(r.mid)}<br>${escapeHtml(r.rationale)}`;
+      } catch (e) { toast(e.message, true); }
+      btn.disabled = false; btn.textContent = "✨ Suggest a price";
+    }
+
+    async function genDescription() {
+      const btn = document.getElementById("btnDesc"); btn.disabled = true; btn.textContent = "Writing…";
+      try {
+        const r = await api("/ai/describe", { method: "POST", body: gatherForm() });
+        document.getElementById("f_description").value = r.description;
+      } catch (e) { toast(e.message, true); }
+      btn.disabled = false; btn.textContent = "✨ Generate from details";
+    }
+
+    async function saveProperty(id) {
+      const body = gatherForm();
+      if (!body.title) return toast("Give your listing a title", true);
+      try {
+        const saved = id
+          ? await api("/properties/" + id, { method: "PUT", body })
+          : await api("/properties", { method: "POST", body });
+        toast("Saved");
+        go("property/" + saved.id);
+      } catch (e) { toast(e.message, true); }
+    }
+
+    // ---------------- PROPERTY DETAIL ----------------
+    async function renderProperty(id) {
+      let p, inquiries = [];
+      try { p = await api("/properties/" + id); inquiries = await api(`/properties/${id}/inquiries`); }
+      catch (e) { return toast(e.message, true); }
+
+      const loc = [p.address, p.suburb, p.city, p.province].filter(Boolean).join(", ");
+      const gallery = (p.images||[]).length
+        ? `<div class="row" style="margin-bottom:14px">${p.images.slice(0,3).map(u=>`<div class="thumb" style="height:120px;background-image:url('${escapeHtml(u)}')"></div>`).join("")}</div>` : "";
+
+      view().innerHTML = `
+        <button class="btn ghost sm" onclick="go('dashboard')">← My properties</button>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin:10px 0">
+          <h2 style="margin:0">${escapeHtml(p.title || "Untitled")}</h2>
+          <span class="badge ${p.status}">${p.status}</span>
+        </div>
+        <div class="card">
+          ${gallery}
+          <div style="font-size:26px;font-weight:800;color:var(--brand)">${p.price?money(p.price):"Price not set"}</div>
+          <div class="muted" style="margin:4px 0 12px">${escapeHtml(loc || "Location not set")}</div>
+          <div class="muted">${p.propertyType} &middot; ${p.bedrooms||0} bed &middot; ${p.bathrooms||0} bath &middot; ${p.garages||0} garage
+            ${p.floorSize?`&middot; ${p.floorSize}m² floor`:""} ${p.erfSize?`&middot; ${p.erfSize}m² erf`:""}</div>
+          ${(p.features||[]).length?`<div style="margin-top:10px">${p.features.map(f=>`<span class="badge live" style="margin:2px">${escapeHtml(f)}</span>`).join("")}</div>`:""}
+          ${p.description?`<p style="margin-top:14px;white-space:pre-wrap">${escapeHtml(p.description)}</p>`:`<p class="muted" style="margin-top:14px">No description yet.</p>`}
+          <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap">
+            <button class="btn ghost sm" onclick="go('edit/${p.id}')">✏️ Edit</button>
+            <button class="btn danger sm" onclick="deleteProperty(${p.id})">🗑 Delete</button>
+          </div>
+        </div>
+
+        <div id="actionPanel"></div>
+
+        <div class="card">
+          <h3>Buyer enquiries (${inquiries.length})</h3>
+          ${inquiries.length ? inquiries.map(inquiryHtml).join("") : `<div class="muted">No enquiries yet. They'll appear here once your listing is live on Property24.</div>`}
+        </div>`;
+
+      renderActionPanel(p);
+    }
+
+    function inquiryHtml(i) {
+      return `<div style="border-bottom:1px solid var(--line);padding:10px 0">
+        <b>${escapeHtml(i.name||"Anonymous")}</b> <span class="muted">&middot; ${escapeHtml(i.email||"")} ${escapeHtml(i.phone||"")}</span>
+        <div>${escapeHtml(i.message||"")}</div>
+        <div class="muted" style="font-size:12px">${escapeHtml(i.source)} &middot; ${escapeHtml(i.createdAt)}</div></div>`;
+    }
+
+    function renderActionPanel(p) {
+      const el = document.getElementById("actionPanel");
+      if (p.status === "live" || p.status === "submitted") {
+        el.innerHTML = `<div class="card">
+          <h3>✅ Listed on Property24</h3>
+          <p>Reference: <b>${escapeHtml(p.p24Reference||"—")}</b></p>
+          ${p.p24Url?`<p><a href="${escapeHtml(p.p24Url)}" target="_blank" rel="noopener">View on Property24 →</a></p>`:""}
+          ${!CONFIG.p24Live?`<div class="notice">Sandbox mode: Property24 credentials aren't configured, so this is a simulated listing. Set <code>P24_API_KEY</code> &amp; <code>P24_FEED_ENDPOINT</code> to publish for real.</div>`:""}
+          <p style="margin-top:10px"><a href="/api/properties/${p.id}/feed.xml?_t=${Store.token}" onclick="return downloadFeed(event,${p.id})">⬇ Download the Property24 feed (XML)</a></p>
+        </div>`;
+        return;
+      }
+      if (p.status === "sold") {
+        el.innerHTML = `<div class="card"><h3>🎉 Sold</h3>
+          <p>Sale price: <b>${money(p.salePrice)}</b> &middot; Our 1% fee: <b>${money(p.commissionDue)}</b></p></div>`;
+        return;
+      }
+      // draft
+      if (!p.mandateAcceptedAt) {
+        el.innerHTML = `<div class="card">
+          <h3>Step 1 — Accept the ${CONFIG.commissionRate}% mandate</h3>
+          <p>By appointing Exceed Props you authorise us to market and list this property on Property24 on your behalf.
+             Our fee is a flat <b>${CONFIG.commissionRate}% of the final sale price</b>, payable on transfer. No upfront costs.</p>
+          <label>Type your full name to accept</label>
+          <input id="mandateName" placeholder="Your full name" />
+          <button class="btn accent" style="margin-top:10px" onclick="acceptMandate(${p.id})">Accept mandate</button>
+        </div>`;
+      } else {
+        el.innerHTML = `<div class="card">
+          <h3>Step 2 — List on Property24</h3>
+          <p class="muted">Mandate accepted by ${escapeHtml(p.mandateSigner)} on ${escapeHtml(p.mandateAcceptedAt)}.</p>
+          <p>We'll build a Property24-ready listing and submit it now.</p>
+          <button class="btn accent" id="btnSubmit" onclick="submitToP24(${p.id})">🚀 List on Property24</button>
+        </div>`;
+      }
+    }
+
+    async function acceptMandate(id) {
+      const signer = document.getElementById("mandateName").value.trim();
+      try { const p = await api(`/properties/${id}/mandate`, { method:"POST", body:{ signer } }); toast("Mandate accepted"); renderActionPanel(p); }
+      catch (e) { toast(e.message, true); }
+    }
+    async function submitToP24(id) {
+      const btn = document.getElementById("btnSubmit"); btn.disabled = true; btn.textContent = "Listing…";
+      try { const r = await api(`/properties/${id}/submit`, { method:"POST" }); toast(r.live ? "Submitted to Property24" : "Listed (sandbox)"); renderProperty(id); }
+      catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = "🚀 List on Property24"; }
+    }
+    async function deleteProperty(id) {
+      if (!confirm("Delete this property permanently?")) return;
+      try { await api("/properties/" + id, { method:"DELETE" }); toast("Deleted"); go("dashboard"); }
+      catch (e) { toast(e.message, true); }
+    }
+    async function downloadFeed(e, id) {
+      e.preventDefault();
+      try {
+        const res = await fetch(`/api/properties/${id}/feed.xml`, { headers: { Authorization: "Bearer " + Store.token } });
+        const blob = await res.blob(); const url = URL.createObjectURL(blob);
+        const a = document.createElement("a"); a.href = url; a.download = `property24-${id}.xml`; a.click();
+        URL.revokeObjectURL(url);
+      } catch { toast("Could not download feed", true); }
+      return false;
+    }
+
+    // ---------------- ASSISTANT ----------------
+    let chatHistory = [];
+    function renderAssistant() {
+      view().innerHTML = `<h2 style="margin:0 0 4px">💬 Selling assistant</h2>
+        <div class="muted" style="margin-bottom:14px">Ask anything about pricing, presentation, viewings, offers or the selling process in South Africa.</div>
+        <div class="card">
+          <div class="chat" id="chat">
+            <div class="msg bot">Hi! I'm your Exceed Props selling assistant. How can I help you sell your home? You can ask me about pricing, staging, viewings, offers to purchase, or anything else.</div>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:12px">
+            <input id="chatInput" placeholder="e.g. How do I prepare for a show day?" onkeydown="if(event.key==='Enter')sendChat()" />
+            <button class="btn" id="chatSend" onclick="sendChat()">Send</button>
+          </div>
+        </div>`;
+    }
+    async function sendChat() {
+      const input = document.getElementById("chatInput");
+      const msg = input.value.trim(); if (!msg) return;
+      input.value = "";
+      const chat = document.getElementById("chat");
+      chat.insertAdjacentHTML("beforeend", `<div class="msg user">${escapeHtml(msg)}</div>`);
+      chat.insertAdjacentHTML("beforeend", `<div class="msg bot" id="pending">…</div>`);
+      chat.scrollTop = chat.scrollHeight;
+      try {
+        const r = await api("/ai/chat", { method:"POST", body:{ history: chatHistory, message: msg } });
+        document.getElementById("pending").remove();
+        chat.insertAdjacentHTML("beforeend", `<div class="msg bot">${escapeHtml(r.reply)}</div>`);
+        chatHistory.push({ role:"user", content: msg }, { role:"assistant", content: r.reply });
+      } catch (e) { document.getElementById("pending").remove(); toast(e.message, true); }
+      chat.scrollTop = chat.scrollHeight;
+    }
+
+    // ---------------- ADMIN ----------------
+    async function renderAdmin() {
+      view().innerHTML = `<h2 style="margin:0 0 12px">📊 Agency admin</h2><div id="stats" class="row"></div>
+        <div class="card"><h3>All properties</h3><div id="adminProps" class="muted">Loading…</div></div>
+        <div class="card"><h3>Recent enquiries</h3><div id="adminInq" class="muted">Loading…</div></div>`;
+      try {
+        const s = await api("/admin/stats");
+        document.getElementById("stats").innerHTML = `
+          ${statCard("Sellers", s.sellers)}
+          ${statCard("Live listings", s.byStatus.live || 0)}
+          ${statCard("Sold", s.soldCount)}
+          ${statCard("Commission earned", money(s.commissionEarned))}`;
+        const props = await api("/admin/properties");
+        document.getElementById("adminProps").classList.remove("muted");
+        document.getElementById("adminProps").innerHTML = props.map(adminRow).join("") || "No properties yet.";
+        const inq = await api("/admin/inquiries");
+        document.getElementById("adminInq").classList.remove("muted");
+        document.getElementById("adminInq").innerHTML = inq.length
+          ? inq.map(i=>`<div style="border-bottom:1px solid var(--line);padding:8px 0"><b>${escapeHtml(i.propertyTitle)}</b> — ${escapeHtml(i.name||"")} ${escapeHtml(i.email||"")} ${escapeHtml(i.phone||"")}<div class="muted">${escapeHtml(i.message||"")}</div></div>`).join("")
+          : "No enquiries yet.";
+      } catch (e) { toast(e.message, true); }
+    }
+    const statCard = (label, val) => `<div class="card center" style="margin:0"><div class="big" style="font-size:28px;color:var(--brand)">${val}</div><div class="muted">${label}</div></div>`;
+    function adminRow(p) {
+      const opts = ["draft","submitted","live","sold","withdrawn"].map(s=>`<option ${p.status===s?"selected":""}>${s}</option>`).join("");
+      return `<div style="border-bottom:1px solid var(--line);padding:12px 0">
+        <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div><b>${escapeHtml(p.title||"Untitled")}</b> <span class="muted">— ${escapeHtml(p.ownerName||p.ownerEmail)} (${escapeHtml(p.ownerPhone||"")})</span>
+            <div class="muted">${escapeHtml([p.suburb,p.city].filter(Boolean).join(", "))} &middot; ${p.price?money(p.price):"—"} ${p.p24Reference?`&middot; P24: ${escapeHtml(p.p24Reference)}`:""}</div></div>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <select id="st_${p.id}" style="width:auto">${opts}</select>
+            <input id="sp_${p.id}" type="number" placeholder="Sale price" value="${p.salePrice||""}" style="width:130px" />
+            <button class="btn sm" onclick="saveAdminStatus(${p.id})">Save</button>
+          </div>
+        </div></div>`;
+    }
+    async function saveAdminStatus(id) {
+      try {
+        await api(`/admin/properties/${id}/status`, { method:"PUT", body:{
+          status: document.getElementById("st_"+id).value,
+          salePrice: Number(document.getElementById("sp_"+id).value)||0,
+        }});
+        toast("Updated"); renderAdmin();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    boot();
+  </script>
+</body>
+</html>

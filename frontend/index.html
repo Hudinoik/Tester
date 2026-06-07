@@ -1,103 +1,127 @@
-<!DOCTYPE html><html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Minyanim SA</title>
-<link rel="stylesheet" href="style.css"></head><body>
-<header><div class="brand"><div class="logo"></div><h1>Minyanim SA</h1></div><nav><a href="login.html">Gabai/Admin Login</a></nav></header>
-<div class="container">
-  <div class="card">
-    <div class="grid grid-2">
-      <input id="q" placeholder="Search by shul name or address" oninput="render()">
-      <div class="row">
-        <select id="type" onchange="render()">
-          <option value="">All Types</option>
-          <option>Shacharis</option><option>Mincha</option><option>Maariv</option>
-          <option>Mincha–Maariv (Back-to-back)</option>
-          <option>Shabbos</option><option>Other</option>
-        </select>
-        <input id="timeq" class="time-input" placeholder="Time" oninput="render()">
-      </div>
-      <div class="row">
-        <button id="geoBtn" class="btn-ghost" onclick="getLocation()">Use my location</button>
-        <select id="sort" onchange="render()"><option value="name">Sort A–Z</option><option value="distance">Sort by distance</option><option value="soonest">Sort by soonest</option><option value="favs">Favourites first</option></select>
-        <span id="locNote" class="muted small"></span>
-      </div>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Exceed Props — Sell your home for a flat 1%</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand"><span class="dot"></span> Exceed<span class="one">Props</span></div>
+    <div class="nav">
+      <button class="btn ghost" onclick="openAuth('login')">Sign in</button>
+      <button class="btn" onclick="openAuth('signup')">Get started</button>
     </div>
   </div>
-  <div class="list" id="list"></div>
-</div>
-<div class="footer small">© <span id="yr"></span> Minyanim SA</div>
-<script src="utils.js"></script>
-<script>
-let all=[], myPos=null;
-async function load(){ const r=await fetch('/shuls?ts='+Date.now()); all=await r.json(); enableTimePicker(); render(); }
-function fmt(t,n){ return n?`${t} (${n})`:t; }
-function timesLine(s){
-  const g={Shacharis:[],Mincha:[],Maariv:[],Shabbos:[],Other:[],BackToBack:[]};
-  (s.minyanim||[]).forEach(m=>{
-    if((m.type||'').startsWith('Shabbos')){
-      const lab=m.type.replace('Shabbos – ','').replace('Shabbos-','').replace('Shabbos ',''); g.Shabbos.push(fmt(`${lab}: ${m.time}`, m.note));
-    }else if(m.type==='Mincha–Maariv (Back-to-back)'){
-      g.BackToBack.push(fmt(m.time,m.note));
-    }else if(g[m.type]){ g[m.type].push(fmt(m.time,m.note)); } else { g.Other.push(fmt(`${m.type}: ${m.time}`,m.note)); }
-  });
-  const piece=(label,arr)=>arr.length?`<div><span class="badge">${label}</span>${arr.join(", ")}</div>`:"";
-  return piece("Shacharis",g.Shacharis)+piece("Mincha",g.Mincha)+piece("Maariv",g.Maariv)+piece("Mincha–Maariv",g.BackToBack)+piece("Shabbos",g.Shabbos)+piece("Other",g.Other);
-}
-function matchTypeEntry(m, typ){
-  if(!typ) return true;
-  if(typ==="Shabbos") return (m.type||'').startsWith('Shabbos');
-  return m.type===typ;
-}
-function soonestMinutesForShul(s, typFilter){
-  const mins=(s.minyanim||[])
-    .filter(m=>matchTypeEntry(m, typFilter))
-    .map(m=>parseHHMM(m.time))
-    .filter(Boolean)
-    .map(t=>minutesUntilNext(t.h,t.mi));
-  return mins.length? Math.min(...mins): Infinity;
-}
-function render(){
-  const q=(document.getElementById('q').value||'').toLowerCase().trim();
-  const tq=(document.getElementById('timeq').value||'').trim();
-  const typ=(document.getElementById('type').value||'');
-  const mode=document.getElementById('sort').value;
-  let data=all.filter(s=>{
-    const txt=((s.name||'')+' '+(s.address||'')).toLowerCase();
-    const matchQ=!q || txt.includes(q);
-    const matchType=!typ || (s.minyanim||[]).some(m=>matchTypeEntry(m,typ));
-    const matchTime=!tq || (s.minyanim||[]).some(m=> (m.time||'').startsWith(tq) || ((m.time||'').indexOf(tq)>=0) );
-    return matchQ && matchType && matchTime;
-  });
-  if(mode==='distance'&&myPos){ data=data.map(s=>({...s,_d:haversine(myPos.lat,myPos.lon,s.lat,s.lon)})).sort((a,b)=>a._d-b._d); }
-  else if(mode==='soonest'){ data=data.map(s=>({...s,_n:soonestMinutesForShul(s, typ||null)})).sort((a,b)=>a._n-b._n); }
-  else if(mode==='favs'){ data.sort((a,b)=>(isFav(b.id)-isFav(a.id))||a.name.localeCompare(b.name)); }
-  else{ data.sort((a,b)=>a.name.localeCompare(b.name)); }
-  document.getElementById('list').innerHTML=data.map(s=>{
-    const d=myPos && s.lat!=null? `${(haversine(myPos.lat,myPos.lon,s.lat,s.lon)).toFixed(1)} km` : '';
-    const star=isFav(s.id)?'★':'☆';
-    const addr=(s.address||'').replace(/'/g,"\\'");
-    return `<div class="card">
-      <h3>${s.name}</h3>
-      <div class="kv"><span class="muted small">${s.address||''}</span>${d?`<span class="badge">${d}</span>`:''}</div>
-      <div style="margin-top:6px">${timesLine(s)||'<span class="muted small">No times listed yet</span>'}</div>
-      <div class="row" style="margin-top:8px">
-        <button class="btn-ghost" onclick="copyText('${addr}')">Copy address</button>
-        <a class="btn-ghost" href="${mapLink(s)}" target="_blank" rel="noopener">Open in Maps</a>
-        <button class="btn-ghost" onclick="toggleFav(${s.id}); render()">${star} Favourite</button>
+
+  <div class="container">
+    <section class="hero">
+      <span class="pill">🇿🇦 We list your home on Property24 — for just 1%</span>
+      <h1>Sell your home. Keep <em>more</em> of what it's worth.</h1>
+      <p class="lead">
+        Exceed Props acts as your agent. We help you price it, write the listing, and publish it on
+        Property24 on your behalf — for a flat <strong>1% commission</strong> instead of the usual 5–7%.
+      </p>
+      <button class="btn accent" onclick="openAuth('signup')">List my property →</button>
+      &nbsp;
+      <button class="btn ghost" onclick="document.getElementById('how').scrollIntoView({behavior:'smooth'})">How it works</button>
+    </section>
+
+    <section class="card" id="how">
+      <h2>How it works</h2>
+      <p class="muted">Three steps, and we do the heavy lifting.</p>
+      <div class="steps">
+        <div class="step"><div class="n">1</div><b>Add your property</b><p class="muted">Tell us about your home. Our AI suggests a price and writes a polished listing description for you.</p></div>
+        <div class="step"><div class="n">2</div><b>Accept the 1% mandate</b><p class="muted">A simple, transparent agreement — 1% of the eventual sale price. No upfront fees.</p></div>
+        <div class="step"><div class="n">3</div><b>We list it on Property24</b><p class="muted">We syndicate your listing to Property24 and forward every buyer enquiry straight to you.</p></div>
       </div>
-    </div>`;
-  }).join('');
-}
-function getLocation(){
-  if(location.protocol!=='https:'){ alert('Location requires HTTPS. Open the secure site URL.'); return; }
-  if(!navigator.geolocation){ alert('Geolocation not supported on this device.'); return; }
-  navigator.geolocation.getCurrentPosition(
-    p=>{ myPos={lat:p.coords.latitude, lon:p.coords.longitude}; document.getElementById('geoBtn').textContent='Location set'; document.getElementById('locNote').textContent='Distance sorting uses saved coordinates.'; render(); },
-    e=>{ alert('Please allow location permission in your browser settings.'); },
-    {enableHighAccuracy:true, timeout:10000, maximumAge:0}
-  );
-}
-document.getElementById('yr').textContent=(new Date()).getFullYear();
-enableTimePicker(); load();
-</script>
-</body></html>
+    </section>
+
+    <section class="card">
+      <h2>1% vs the traditional agent</h2>
+      <p class="muted">On a R2,000,000 sale:</p>
+      <div class="compare">
+        <div class="col">
+          <div class="muted">Traditional agent (6%)</div>
+          <div class="big" style="color:var(--danger)">R120,000</div>
+          <div class="muted">in commission</div>
+        </div>
+        <div class="col win">
+          <div class="muted">Exceed Props (1%)</div>
+          <div class="big" style="color:var(--brand)">R20,000</div>
+          <div class="muted">You keep <b>R100,000</b> more</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card center">
+      <h2>Ready to sell smarter?</h2>
+      <p class="muted">Create a free account and add your first property in minutes.</p>
+      <button class="btn accent" onclick="openAuth('signup')">Get started</button>
+    </section>
+
+    <p class="center muted" style="padding:18px 0 40px">
+      Exceed Props &middot; a 1% property selling agent &middot; listings published on Property24
+    </p>
+  </div>
+
+  <!-- auth modal -->
+  <div class="overlay hidden" id="authOverlay">
+    <div class="modal">
+      <div class="tabs">
+        <div class="tab active" id="tabLogin" onclick="switchAuth('login')">Sign in</div>
+        <div class="tab" id="tabSignup" onclick="switchAuth('signup')">Create account</div>
+      </div>
+      <form id="authForm" onsubmit="return submitAuth(event)">
+        <div id="signupFields" class="hidden">
+          <label>Full name</label>
+          <input id="auName" placeholder="Thandi Mokoena" />
+          <label>Phone</label>
+          <input id="auPhone" placeholder="082 123 4567" />
+        </div>
+        <label>Email</label>
+        <input id="auEmail" type="email" required placeholder="you@email.com" />
+        <label>Password</label>
+        <input id="auPass" type="password" required placeholder="••••••••" minlength="6" />
+        <div style="margin-top:18px; display:flex; gap:10px;">
+          <button type="submit" class="btn" id="authSubmit" style="flex:1">Sign in</button>
+          <button type="button" class="btn ghost" onclick="closeAuth()">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+  <script>
+    if (Store.token) location.href = "/app.html";
+    let authMode = "login";
+
+    function openAuth(mode) { switchAuth(mode); document.getElementById("authOverlay").classList.remove("hidden"); }
+    function closeAuth() { document.getElementById("authOverlay").classList.add("hidden"); }
+    function switchAuth(mode) {
+      authMode = mode;
+      document.getElementById("tabLogin").classList.toggle("active", mode === "login");
+      document.getElementById("tabSignup").classList.toggle("active", mode === "signup");
+      document.getElementById("signupFields").classList.toggle("hidden", mode !== "signup");
+      document.getElementById("authSubmit").textContent = mode === "login" ? "Sign in" : "Create account";
+    }
+
+    async function submitAuth(e) {
+      e.preventDefault();
+      const email = auEmail.value.trim(), password = auPass.value;
+      try {
+        const path = authMode === "login" ? "/login" : "/signup";
+        const body = authMode === "login"
+          ? { email, password }
+          : { email, password, name: auName.value.trim(), phone: auPhone.value.trim() };
+        const data = await api(path, { method: "POST", body, auth: false });
+        Store.token = data.token;
+        Store.user = data.user;
+        location.href = "/app.html";
+      } catch (err) { toast(err.message, true); }
+      return false;
+    }
+  </script>
+</body>
+</html>
